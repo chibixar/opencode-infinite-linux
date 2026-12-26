@@ -1,28 +1,60 @@
 # OpenCode Infinite — Linux Terminal Plugin Setup
 
-A clean, source-built Linux setup for the **OpenCode Infinite** plugin (`infinite-sidecar` + `egress-identity` hooks) that runs **completely in the background** whenever you launch normal `opencode` in your terminal.
+A source-built Linux setup for the **OpenCode Infinite** plugin (`infinite-sidecar` + `egress-identity` + Bun `fetch` proxy/retry shim) that runs **invisibly in the background** whenever you launch normal `opencode` in your terminal.
 
-- **Invisible & on-demand:** Starts `infinite-sidecar` automatically when you run `opencode`, and stops it when you exit—no desktop window, no system daemon, no `sudo`.
-- **Isolated to OpenCode only:** Routes only OpenCode through its local forward-proxy gate (`http://127.0.0.1:18120`), leaving Hiddify, system proxies, and all other apps untouched.
-- **Residential exits out of the box:** Defaults to **URnetwork** (anonymous residential HTTP proxies via `api.bringyour.com`—no account, email, or binary needed). Also supports `AUTO`, `WARP`, `TOR`, `PROXY`, and `SOCKS`.
-- **Session identity rotation:** Rewrites `x-opencode-session-id`, `x-session-affinity`, and `prompt_cache_key` in sync with each new IP so the gateway doesn't correlate sessions across exits.
-- **No auto-updates:** Built from source on your machine with no background self-updater.
+> **For AI coding agents & maintainers:** See [AGENTS.md](AGENTS.md) for architecture invariants, Linux-specific fixes, and exact diagnostic commands.
+
+---
+
+## Key Features
+
+- **Invisible & on-demand:** Starts `infinite-sidecar` automatically when `opencode` runs and stops it on exit—no desktop window, no root daemon, no `sudo`.
+- **Isolated to OpenCode only:** Routes only OpenCode's outbound API requests through a loopback forward-proxy gate (`http://127.0.0.1:18120`). Leaves Hiddify, system proxies, browsers, and all other apps untouched.
+- **Fixes Linux CLI proxy routing:** Stock Linux `opencode` (Bun) ignores `HTTP_PROXY` / `HTTPS_PROXY` env vars. This repo patches `plugin/src/sidecar.ts` to wrap `globalThis.fetch` and pass `{ proxy }` natively to Bun's `fetch()`.
+- **Transparent `fetch`-level rotation & retry:** Intercepts `429` / `402` / `Free usage limit reached` responses and dead-peer errors (`502`/`503`/`504`/socket drops) *before* OpenCode sees them, deduplicates concurrent rotations across parallel subagents, rotates session/project/cache-key identity, and replays up to 6 times.
+- **Zero auto-updates:** Built locally from source with Cargo (`--release --locked`); no background self-updater.
+
+---
+
+## How It Works (Network Architecture)
+
+```text
+opencode (terminal TUI / opencode serve)
+  │  plugin/src/sidecar.ts wraps globalThis.fetch({ proxy: "http://127.0.0.1:18120" })
+  │  plugin/src/egress-identity.ts + sidecar.ts rotate ses_*, x-opencode-project, prompt_cache_key
+  ▼
+127.0.0.1:18120  (infinite-sidecar Rust forward-proxy gate)
+127.0.0.1:18130  (loopback control API, Bearer token in ~/.config/opencode-infinite-plugin/control.token)
+  ▼
+Active egress mode:
+  • URNETWORK  — hosted HTTP proxy via api.bringyour.com (client-only; your IP is never shared)
+  • AUTO       — automatically rotates across URnetwork, public proxies, Tor, WARP, etc.
+  • PROXY      — your own HTTP proxy list or rotating proxy endpoint
+  • SOCKS      — your own SOCKS5 servers via built-in local bridge
+  • WARP / TOR — optional Cloudflare WARP or loopback Tor
+  ▼
+opencode.ai:443  (end-to-end verified HTTPS/TLS — proxies cannot read prompts, code, or tokens)
+```
+
+### Interaction with Hiddify / System VPNs
+- **Hiddify in System Proxy mode:** OpenCode talks only to `127.0.0.1:18120`, and `infinite-sidecar` strips `HTTP_PROXY`/`HTTPS_PROXY` for its own outbound tunnels. Other apps stay on Hiddify untouched.
+- **Hiddify in TUN mode:** Other apps stay on Hiddify untouched; OpenCode's upstream tunnel rides through Hiddify's TUN and exits from `infinite-sidecar`'s chosen exit IP.
 
 ---
 
 ## Prerequisites
 
 - **Linux x86_64 / arm64**
-- **Rust toolchain** (`cargo` / `rustc` with Rust 2024 edition support, i.e. Rust 1.85+)
+- **Rust toolchain** (`rustc` / `cargo` supporting Rust 2024 edition, i.e. Rust `1.85+`)
 - **`node`**, **`curl`**, **`jq`**
-- **OpenCode CLI `v2.6+`** (older versions like `1.18.x` ignore `HTTPS_PROXY` and lack the plugin hooks)
+- **OpenCode CLI `v2.6+`** *(older `1.x` versions lack the required plugin hooks and gateway formatting)*
 
-On Fedora:
+**Fedora:**
 ```sh
 sudo dnf install -y rust cargo nodejs curl jq
 ```
 
-On Ubuntu / Debian:
+**Ubuntu / Debian:**
 ```sh
 sudo apt update && sudo apt install -y cargo rustc nodejs curl jq
 ```
@@ -31,13 +63,13 @@ sudo apt update && sudo apt install -y cargo rustc nodejs curl jq
 
 ## 1. Install or Upgrade OpenCode
 
-If you don't have OpenCode installed yet:
-```sh
-curl -fsSL https://opencode.ai/install | bash
-```
+OpenCode itself is **not** bundled in this repository. Install or upgrade it first:
 
-If you already have OpenCode installed (make sure you are on `v2.6+`):
 ```sh
+# Fresh install
+curl -fsSL https://opencode.ai/install | bash
+
+# Or upgrade an existing install to v2.6+
 opencode upgrade
 opencode --version
 ```
@@ -45,8 +77,6 @@ opencode --version
 ---
 
 ## 2. Install This Plugin
-
-Clone this repository and run `./install.sh`:
 
 ```sh
 git clone https://github.com/chibixar/opencode-infinite-linux.git
@@ -56,42 +86,61 @@ cd opencode-infinite-linux
 
 What `./install.sh` does:
 1. Compiles `plugin/sidecar` (`cargo build --release --locked`).
-2. Installs the plugin and compiled `infinite-sidecar` binary into `~/.local/share/opencode-infinite-plugin`.
-3. Registers the plugin path in `~/.config/opencode/opencode.jsonc` (creating a one-time backup `.bak-opencode-infinite`).
-4. Sets the default egress mode to `URNETWORK` and verifies a live exit IP.
+2. Installs plugin sources and the compiled `infinite-sidecar` binary into `~/.local/share/opencode-infinite-plugin`.
+3. Safely registers `~/.local/share/opencode-infinite-plugin` in `~/.config/opencode/opencode.jsonc` (preserving existing settings and creating a one-time `.bak-opencode-infinite` backup).
+4. Configures the initial egress mode (`URNETWORK` by default) and verifies a live exit IP.
 
-Optional flags:
+Options:
 ```sh
-./install.sh --mode AUTO       # use AUTO instead of URNETWORK
-./install.sh --skip-mode       # install without testing/setting initial mode
+./install.sh --mode AUTO       # start in AUTO mode instead of URNETWORK
+./install.sh --skip-mode       # install without provisioning an initial exit IP
+```
+
+If OpenCode's background service was already running before install or update, restart it once:
+```sh
+pkill -f "opencode serve"
 ```
 
 ---
 
 ## 3. Usage
 
-Just run OpenCode normally in any project folder:
-
+Run OpenCode normally in any project folder:
 ```sh
 opencode
 ```
 
-The plugin loads automatically, starts `infinite-sidecar` in the background, rotates on `provider.free-limit`, and shuts down cleanly when you exit.
-
 ### Slash commands inside OpenCode
-- `/infinite status` — show active mode, exit IP, gate port, and burn count
-- `/infinite new-ip` — rotate to a fresh exit IP immediately
-- `/infinite urnetwork` — switch to URnetwork residential proxies
-- `/infinite auto` — switch to AUTO mode
-- `/infinite off` — direct connection (bypass proxy)
-- `/infinite forget` — clear burned IP history
+| Command | Action |
+|---|---|
+| `/infinite status` | Show active mode, exit IP, gate port, and burn count |
+| `/infinite new-ip` | Rotate immediately to a fresh exit IP |
+| `/infinite urnetwork` | Switch to URnetwork hosted proxies |
+| `/infinite auto` | Switch to AUTO mode (falls back across available routes) |
+| `/infinite proxy` | Switch to custom/public HTTP proxy mode |
+| `/infinite off` | Direct connection (bypass proxy) |
+| `/infinite forget` | Clear burned exit IP history |
+| `/infinite diagnostics` | Show recent rotation/engine logs |
+
+---
+
+## Troubleshooting & Practical Limits
+
+- **Still hitting `Free usage limit reached` on every prompt in a long chat?**
+  Large uncompacted sessions (e.g. `> 50k–100k` tokens) can exceed a single fresh IP's entire free-tier allowance on one request, causing every new IP to refuse immediately. Run `/compact` early (around `20k–40k` tokens) or start a clean chat with `/new`.
+- **URnetwork free pool saturated / recycled IPs:**
+  URnetwork's free `"best_available"` pool is shared by many users and includes cloud VPS peers. If several URnetwork rotations in a row are already burned, switch to `/infinite auto`, use `/infinite proxy` with your own proxy, or switch models with `/models`.
+- **Parallel subagents:**
+  Although `fetch`-level retry deduplicates concurrent rotations, spawning 10+ parallel subagents at once can quickly exhaust a single exit IP. Prefer sequential work or 1–2 subagents at a time on the free tier.
+- **Changes not taking effect after updating plugin files:**
+  OpenCode runs a persistent `opencode serve --service` background process. Restart it with `pkill -f "opencode serve"` before launching `opencode`.
 
 ---
 
 ## Uninstall
 
 ```sh
-./uninstall.sh          # unregister plugin & remove installed files
+./uninstall.sh          # unregister plugin & remove ~/.local/share/opencode-infinite-plugin
 ./uninstall.sh --purge  # also remove ~/.config/opencode-infinite-plugin state
 ```
 
@@ -99,6 +148,6 @@ The plugin loads automatically, starts `infinite-sidecar` in the background, rot
 
 ## Credits & License
 
-Plugin and Rust `infinite-core` / `infinite-tokens` engine are sourced from [jekooo/opencode-infinite](https://gitlab.com/jekooo/opencode-infinite).
+Plugin and Rust `infinite-core` / `infinite-tokens` engine are sourced from [jekooo/opencode-infinite](https://gitlab.com/jekooo/opencode-infinite), adapted with Linux CLI Bun `fetch` proxy routing, transparent `fetch`-level retry, and a Linux source installer.
 
 Licensed under **GPL-3.0-only** — see [LICENSE](LICENSE).
