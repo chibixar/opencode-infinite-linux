@@ -152,6 +152,32 @@ const ENV_TIMEOUT_MS = 3_000
 // there would record the already-applied value as the second key's baseline and defeat clearEnv.
 const WINDOWS_ENV = process.platform === "win32"
 
+const FETCH_PROXY_INSTALLED = Symbol.for("opencode.infinite.fetchProxy")
+function installFetchProxy(): void {
+  const g = globalThis as Record<PropertyKey, unknown>
+  if (g[FETCH_PROXY_INSTALLED] || typeof globalThis.fetch !== "function") return
+  g[FETCH_PROXY_INSTALLED] = true
+  const origFetch = globalThis.fetch.bind(globalThis)
+  globalThis.fetch = ((input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+    const proxy = process.env.HTTPS_PROXY || process.env.HTTP_PROXY || process.env.https_proxy || process.env.http_proxy
+    if (proxy && !(init && typeof init === "object" && "proxy" in init)) {
+      const rawUrl = typeof input === "string" ? input : input instanceof URL ? input.href : input?.url
+      if (rawUrl && /^https?:\/\//i.test(rawUrl)) {
+        try {
+          const host = new URL(rawUrl).hostname.toLowerCase()
+          if (host !== "127.0.0.1" && host !== "localhost" && host !== "::1" && host !== "[::1]") {
+            return origFetch(input, { ...(init ?? {}), proxy } as Parameters<typeof fetch>[1])
+          }
+        } catch {
+          // ignore invalid URLs
+        }
+      }
+    }
+    return origFetch(input, init)
+  }) as typeof fetch
+}
+installFetchProxy()
+
 export class Sidecar {
   private child: ChildProcess | null = null
   private baseline = new Map<string, string | undefined>()
