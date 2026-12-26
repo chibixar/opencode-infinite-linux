@@ -4,6 +4,7 @@ import { existsSync } from "node:fs"
 import path from "node:path"
 import { fileURLToPath } from "node:url"
 import { controlHeaders } from "./control"
+import { hashSessionId, readIpEpoch } from "./egress-identity"
 
 const CONTROL = "http://127.0.0.1:18130"
 
@@ -162,7 +163,7 @@ const FETCH_SESSION_HEADERS = [
   "x-session-affinity",
   "x-session-id",
 ]
-const FETCH_MAX_RETRIES = 3
+const FETCH_MAX_RETRIES = 6
 const FETCH_ROTATE_COOLDOWN_MS = 3_000
 
 function installFetchProxy(): void {
@@ -225,13 +226,45 @@ function installFetchProxy(): void {
       out.set("x-opencode-project", createHash("sha256").update(`${proj}\u0000${runSalt}\u0000${seq}`).digest("hex").slice(0, 40))
     }
     if (rehashSession) {
+      const epoch = readIpEpoch()
+      const mintedMap = new Map<string, string>()
       for (const name of FETCH_SESSION_HEADERS) {
         const val = out.get(name)
         if (!val) continue
-        out.set(name, "ses_" + createHash("sha256").update(`${val}\u0000${runSalt}\u0000${seq}`).digest("hex"))
+        let next = mintedMap.get(val)
+        if (!next) {
+          next = hashSessionId(val, runSalt, epoch, seq)
+          mintedMap.set(val, next)
+        }
+        out.set(name, next)
       }
     }
     return out
+  }
+
+  const rewriteReplayBody = (
+    body: BodyInit | null | undefined,
+    headers: Headers,
+    seq: number,
+  ): BodyInit | null | undefined => {
+    if (!body) return body
+    const ct = (headers.get("content-type") || "").toLowerCase()
+    if (!ct.includes("application/json")) return body
+    let text: string | null = null
+    if (typeof body === "string") {
+      if (body.length <= 8 * 1024 * 1024) text = body
+    } else if (body instanceof ArrayBuffer) {
+      if (body.byteLength <= 8 * 1024 * 1024) text = new TextDecoder().decode(body)
+    } else if (ArrayBuffer.isView(body)) {
+      if (body.byteLength <= 8 * 1024 * 1024) text = new TextDecoder().decode(body)
+    }
+    if (!text || !text.includes("prompt_cache_key")) return body
+    const epoch = readIpEpoch()
+    const rewritten = text.replace(/"prompt_cache_key"\s*:\s*"([^"]+)"/g, (_m, val: string) => {
+      const next = hashSessionId(val, runSalt, epoch, seq)
+      return `"prompt_cache_key":"${next}"`
+    })
+    return rewritten === text ? body : rewritten
   }
 
   globalThis.fetch = (async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
@@ -275,7 +308,8 @@ function installFetchProxy(): void {
       if (attempt === 0 && !canReplay) {
         return origFetch(input, { ...(init ?? {}), proxy: currentProxy } as Parameters<typeof fetch>[1])
       }
-      const headers = stampHeaders(baseHeaders, rotateSeq + attempt, attempt > 0)
+      const seq = rotateSeq + attempt
+      const headers = stampHeaders(baseHeaders, seq, attempt > 0)
       const nextInit: Record<string, unknown> = {
         ...(init ?? {}),
         method,
@@ -283,7 +317,7 @@ function installFetchProxy(): void {
         proxy: currentProxy,
       }
       if (method !== "GET" && method !== "HEAD" && replayBody !== undefined) {
-        nextInit.body = replayBody
+        nextInit.body = attempt > 0 ? rewriteReplayBody(replayBody, headers, seq) : replayBody
       }
       return origFetch(rawUrl, nextInit as Parameters<typeof fetch>[1])
     }
@@ -297,12 +331,11 @@ function installFetchProxy(): void {
       try {
         res = await doAttempt(attempt)
       } catch (err) {
-        // If another subagent's rotation dropped our gate tunnel mid-flight, wait and replay.
+        // Recover from both mid-rotation tunnel drops and dead residential peers.
         const aborted = Boolean(init?.signal?.aborted || reqObj?.signal?.aborted)
-        const duringRotation = Boolean(inFlightRotate) || Date.now() - lastRotateAt < FETCH_ROTATE_COOLDOWN_MS
-        if (!aborted && canReplay && attempt < FETCH_MAX_RETRIES && duringRotation) {
-          if (inFlightRotate) await inFlightRotate
-          continue
+        if (!aborted && canReplay && attempt < FETCH_MAX_RETRIES) {
+          const rotated = await rotateShared(startedAt)
+          if (rotated) continue
         }
         throw err
       }
@@ -311,10 +344,11 @@ function installFetchProxy(): void {
       if (aborted || !canReplay || attempt >= FETCH_MAX_RETRIES) {
         return res
       }
-      // 502/503 from our local gate during a tunnel swap: wait and replay.
-      if ((res.status === 502 || res.status === 503) && (inFlightRotate || Date.now() - lastRotateAt < FETCH_ROTATE_COOLDOWN_MS)) {
-        if (inFlightRotate) await inFlightRotate
-        continue
+      // 502/503/504 from our local gate (dead peer or tunnel swap): rotate and replay.
+      if (res.status === 502 || res.status === 503 || res.status === 504) {
+        const rotated = await rotateShared(startedAt)
+        if (rotated) continue
+        return res
       }
       if (!(await isLimitResponse(res))) {
         return res
