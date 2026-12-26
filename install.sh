@@ -110,7 +110,8 @@ if [ "$SKIP_MODE" = 0 ]; then
   sleep 1
   TOK="$(tr -d '\r\n' < "$STATE_DIR/control.token")"
   curl -fsS -m 60 -X POST -H "Authorization: Bearer $TOK" "http://127.0.0.1:18130/mode?mode=$MODE" | jq '{ok,mode,ip,message}'
-  curl -fsS -m 5 -X POST -H "Authorization: Bearer $TOK" "http://127.0.0.1:18130/stop" >/dev/null 2>&1 || true
+  # Terminate with SIGTERM instead of POST /stop, which calls cut_to_none() and resets mode to NONE.
+  kill "$SPID" 2>/dev/null || true
   wait "$SPID" 2>/dev/null || true
   trap - EXIT
 else
