@@ -1,0 +1,8 @@
+plugin/sidecar/target/
+plugin/sidecar/bin/
+node_modules/
+*.log
+*.token
+urnetwork.json
+urnetwork.proxy
+.DS_Store
