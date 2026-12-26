@@ -1,4 +1,5 @@
 import { spawn, type ChildProcess } from "node:child_process"
+import { createHash } from "node:crypto"
 import { existsSync } from "node:fs"
 import path from "node:path"
 import { fileURLToPath } from "node:url"
@@ -153,27 +154,169 @@ const ENV_TIMEOUT_MS = 3_000
 const WINDOWS_ENV = process.platform === "win32"
 
 const FETCH_PROXY_INSTALLED = Symbol.for("opencode.infinite.fetchProxy")
+const FETCH_LIMIT_RE =
+  /(free.*usage|usage.*limit|free.*limit|limit.*reached|reached.*limit|quota.*exceeded|too many requests|payment required)/i
+const FETCH_SESSION_HEADERS = [
+  "x-opencode-session-id",
+  "x-opencode-session",
+  "x-session-affinity",
+  "x-session-id",
+]
+const FETCH_MAX_RETRIES = 3
+const FETCH_ROTATE_COOLDOWN_MS = 3_000
+
 function installFetchProxy(): void {
   const g = globalThis as Record<PropertyKey, unknown>
   if (g[FETCH_PROXY_INSTALLED] || typeof globalThis.fetch !== "function") return
   g[FETCH_PROXY_INSTALLED] = true
   const origFetch = globalThis.fetch.bind(globalThis)
-  globalThis.fetch = ((input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
-    const proxy = process.env.HTTPS_PROXY || process.env.HTTP_PROXY || process.env.https_proxy || process.env.http_proxy
-    if (proxy && !(init && typeof init === "object" && "proxy" in init)) {
-      const rawUrl = typeof input === "string" ? input : input instanceof URL ? input.href : input?.url
-      if (rawUrl && /^https?:\/\//i.test(rawUrl)) {
-        try {
-          const host = new URL(rawUrl).hostname.toLowerCase()
-          if (host !== "127.0.0.1" && host !== "localhost" && host !== "::1" && host !== "[::1]") {
-            return origFetch(input, { ...(init ?? {}), proxy } as Parameters<typeof fetch>[1])
-          }
-        } catch {
-          // ignore invalid URLs
+
+  let inFlightRotate: Promise<boolean> | null = null
+  let lastRotateAt = 0
+  let rotateSeq = 0
+
+  const rotateShared = (startedAt: number): Promise<boolean> => {
+    // If another concurrent request already rotated after this request started, just reuse it.
+    if (lastRotateAt > startedAt && Date.now() - lastRotateAt < FETCH_ROTATE_COOLDOWN_MS) {
+      return Promise.resolve(true)
+    }
+    if (inFlightRotate) return inFlightRotate
+    inFlightRotate = (async () => {
+      try {
+        const res = await origFetch(`${CONTROL}/rotate`, {
+          method: "POST",
+          headers: auth(),
+          signal: AbortSignal.timeout(45_000),
+        })
+        if (!res.ok) return false
+        const body = (await res.json().catch(() => null)) as { ok?: boolean } | null
+        if (body?.ok) {
+          rotateSeq += 1
+          lastRotateAt = Date.now()
+          return true
         }
+        return false
+      } catch {
+        return false
+      } finally {
+        inFlightRotate = null
+      }
+    })()
+    return inFlightRotate
+  }
+
+  const isLimitResponse = async (res: Response): Promise<boolean> => {
+    if (res.status >= 200 && res.status < 300) return false
+    if (res.status === 429 || res.status === 402) return true
+    if (res.status < 400 || res.status >= 500) return false
+    try {
+      const text = (await res.clone().text()).slice(0, 4096)
+      return FETCH_LIMIT_RE.test(text)
+    } catch {
+      return false
+    }
+  }
+
+  const rehashHeaders = (baseHeaders: Headers, seq: number): Headers => {
+    const out = new Headers(baseHeaders)
+    for (const name of FETCH_SESSION_HEADERS) {
+      const val = out.get(name)
+      if (!val) continue
+      out.set(name, "ses_" + createHash("sha256").update(`${val}\u0000retry\u0000${seq}`).digest("hex"))
+    }
+    return out
+  }
+
+  globalThis.fetch = (async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+    const proxy = process.env.HTTPS_PROXY || process.env.HTTP_PROXY || process.env.https_proxy || process.env.http_proxy
+    if (!proxy || (init && typeof init === "object" && "proxy" in init)) {
+      return origFetch(input, init)
+    }
+    const rawUrl = typeof input === "string" ? input : input instanceof URL ? input.href : input?.url
+    if (!rawUrl || !/^https?:\/\//i.test(rawUrl)) {
+      return origFetch(input, init)
+    }
+    let host = ""
+    try {
+      host = new URL(rawUrl).hostname.toLowerCase()
+    } catch {
+      return origFetch(input, init)
+    }
+    if (host === "127.0.0.1" || host === "localhost" || host === "::1" || host === "[::1]") {
+      return origFetch(input, init)
+    }
+
+    // Prepare a replayable snapshot if possible (POST/PUT with non-streaming body).
+    const reqObj = input instanceof Request ? input : null
+    const method = (init?.method ?? reqObj?.method ?? "GET").toUpperCase()
+    const baseHeaders = new Headers(init?.headers ?? reqObj?.headers ?? undefined)
+    let replayBody: BodyInit | null | undefined = init?.body
+    let canReplay = true
+    if (replayBody === undefined && reqObj && method !== "GET" && method !== "HEAD") {
+      try {
+        replayBody = await reqObj.clone().arrayBuffer()
+      } catch {
+        canReplay = false
+      }
+    } else if (replayBody instanceof ReadableStream) {
+      canReplay = false
+    }
+
+    const doAttempt = (attempt: number): Promise<Response> => {
+      const currentProxy =
+        process.env.HTTPS_PROXY || process.env.HTTP_PROXY || process.env.https_proxy || process.env.http_proxy || proxy
+      if (attempt === 0 && !canReplay) {
+        return origFetch(input, { ...(init ?? {}), proxy: currentProxy } as Parameters<typeof fetch>[1])
+      }
+      const headers = attempt > 0 ? rehashHeaders(baseHeaders, rotateSeq + attempt) : baseHeaders
+      const nextInit: Record<string, unknown> = {
+        ...(init ?? {}),
+        method,
+        headers,
+        proxy: currentProxy,
+      }
+      if (method !== "GET" && method !== "HEAD" && replayBody !== undefined) {
+        nextInit.body = replayBody
+      }
+      return origFetch(rawUrl, nextInit as Parameters<typeof fetch>[1])
+    }
+
+    for (let attempt = 0; ; attempt += 1) {
+      if (inFlightRotate && attempt > 0) {
+        await inFlightRotate
+      }
+      const startedAt = Date.now()
+      let res: Response
+      try {
+        res = await doAttempt(attempt)
+      } catch (err) {
+        // If another subagent's rotation dropped our gate tunnel mid-flight, wait and replay.
+        const aborted = Boolean(init?.signal?.aborted || reqObj?.signal?.aborted)
+        const duringRotation = Boolean(inFlightRotate) || Date.now() - lastRotateAt < FETCH_ROTATE_COOLDOWN_MS
+        if (!aborted && canReplay && attempt < FETCH_MAX_RETRIES && duringRotation) {
+          if (inFlightRotate) await inFlightRotate
+          continue
+        }
+        throw err
+      }
+
+      const aborted = Boolean(init?.signal?.aborted || reqObj?.signal?.aborted)
+      if (aborted || !canReplay || attempt >= FETCH_MAX_RETRIES) {
+        return res
+      }
+      // 502/503 from our local gate during a tunnel swap: wait and replay.
+      if ((res.status === 502 || res.status === 503) && (inFlightRotate || Date.now() - lastRotateAt < FETCH_ROTATE_COOLDOWN_MS)) {
+        if (inFlightRotate) await inFlightRotate
+        continue
+      }
+      if (!(await isLimitResponse(res))) {
+        return res
+      }
+      const rotated = await rotateShared(startedAt)
+      if (!rotated) {
+        return res
       }
     }
-    return origFetch(input, init)
   }) as typeof fetch
 }
 installFetchProxy()
