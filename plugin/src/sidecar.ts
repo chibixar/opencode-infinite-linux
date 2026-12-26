@@ -174,6 +174,7 @@ function installFetchProxy(): void {
   let inFlightRotate: Promise<boolean> | null = null
   let lastRotateAt = 0
   let rotateSeq = 0
+  const runSalt = createHash("sha256").update(`${process.pid}:${Date.now()}:${Math.random()}`).digest("hex").slice(0, 16)
 
   const rotateShared = (startedAt: number): Promise<boolean> => {
     // If another concurrent request already rotated after this request started, just reuse it.
@@ -217,12 +218,18 @@ function installFetchProxy(): void {
     }
   }
 
-  const rehashHeaders = (baseHeaders: Headers, seq: number): Headers => {
+  const stampHeaders = (baseHeaders: Headers, seq: number, rehashSession: boolean): Headers => {
     const out = new Headers(baseHeaders)
-    for (const name of FETCH_SESSION_HEADERS) {
-      const val = out.get(name)
-      if (!val) continue
-      out.set(name, "ses_" + createHash("sha256").update(`${val}\u0000retry\u0000${seq}`).digest("hex"))
+    const proj = out.get("x-opencode-project")
+    if (proj) {
+      out.set("x-opencode-project", createHash("sha256").update(`${proj}\u0000${runSalt}\u0000${seq}`).digest("hex").slice(0, 40))
+    }
+    if (rehashSession) {
+      for (const name of FETCH_SESSION_HEADERS) {
+        const val = out.get(name)
+        if (!val) continue
+        out.set(name, "ses_" + createHash("sha256").update(`${val}\u0000${runSalt}\u0000${seq}`).digest("hex"))
+      }
     }
     return out
   }
@@ -268,7 +275,7 @@ function installFetchProxy(): void {
       if (attempt === 0 && !canReplay) {
         return origFetch(input, { ...(init ?? {}), proxy: currentProxy } as Parameters<typeof fetch>[1])
       }
-      const headers = attempt > 0 ? rehashHeaders(baseHeaders, rotateSeq + attempt) : baseHeaders
+      const headers = stampHeaders(baseHeaders, rotateSeq + attempt, attempt > 0)
       const nextInit: Record<string, unknown> = {
         ...(init ?? {}),
         method,
