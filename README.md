@@ -27,11 +27,12 @@ opencode (terminal TUI / opencode serve)
 127.0.0.1:18130  (loopback control API, Bearer token in ~/.config/opencode-infinite-plugin/control.token)
   ▼
 Active egress mode:
-  • URNETWORK  — hosted HTTP proxy via api.bringyour.com (client-only; your IP is never shared)
-  • AUTO       — automatically rotates across URnetwork, public proxies, Tor, WARP, etc.
+  • PSIPHON    — default: official Psiphon tunnel core (31 regions, loopback HTTP proxy, no root/daemon)
+  • AUTO       — automatically rotates across Psiphon, public proxies, Tor, WARP, etc.
   • PROXY      — your own HTTP proxy list or rotating proxy endpoint
   • SOCKS      — your own SOCKS5 servers via built-in local bridge
   • WARP / TOR — optional Cloudflare WARP or loopback Tor
+  • URNETWORK  — paid UR Pro only (free anonymous hosted proxies were removed Dec 26, 2026)
   ▼
 opencode.ai:443  (end-to-end verified HTTPS/TLS — proxies cannot read prompts, code, or tokens)
 ```
@@ -86,13 +87,13 @@ cd opencode-infinite-linux
 
 What `./install.sh` does:
 1. Compiles `plugin/sidecar` (`cargo build --release --locked`).
-2. Installs plugin sources and the compiled `infinite-sidecar` binary into `~/.local/share/opencode-infinite-plugin`.
+2. Downloads the official Linux `psiphon-tunnel-core` binary (SHA-256 verified) and installs the plugin + `infinite-sidecar` into `~/.local/share/opencode-infinite-plugin`.
 3. Safely registers `~/.local/share/opencode-infinite-plugin` in `~/.config/opencode/opencode.jsonc` (preserving existing settings and creating a one-time `.bak-opencode-infinite` backup).
-4. Configures the initial egress mode (`URNETWORK` by default) and verifies a live exit IP.
+4. Configures the initial egress mode (`PSIPHON` by default) and verifies a live exit IP.
 
 Options:
 ```sh
-./install.sh --mode AUTO       # start in AUTO mode instead of URNETWORK
+./install.sh --mode AUTO       # start in AUTO mode instead of PSIPHON
 ./install.sh --skip-mode       # install without provisioning an initial exit IP
 ```
 
@@ -115,9 +116,10 @@ opencode
 |---|---|
 | `/infinite status` | Show active mode, exit IP, gate port, and burn count |
 | `/infinite new-ip` | Rotate immediately to a fresh exit IP |
-| `/infinite urnetwork` | Switch to URnetwork hosted proxies |
+| `/infinite psiphon` | Switch to Psiphon (31-region rotating tunnel, default) |
 | `/infinite auto` | Switch to AUTO mode (falls back across available routes) |
 | `/infinite proxy` | Switch to custom/public HTTP proxy mode |
+| `/infinite urnetwork` | Switch to URnetwork (requires paid UR Pro since Dec 26, 2026) |
 | `/infinite off` | Direct connection (bypass proxy) |
 | `/infinite forget` | Clear burned exit IP history |
 | `/infinite diagnostics` | Show recent rotation/engine logs |
@@ -128,8 +130,8 @@ opencode
 
 - **Still hitting `Free usage limit reached` on every prompt in a long chat?**
   Large uncompacted sessions (e.g. `> 50k–100k` tokens) can exceed a single fresh IP's entire free-tier allowance on one request, causing every new IP to refuse immediately. Run `/compact` early (around `20k–40k` tokens) or start a clean chat with `/new`.
-- **URnetwork free pool saturated / recycled IPs:**
-  URnetwork's free `"best_available"` pool is shared by many users and includes cloud VPS peers. If several URnetwork rotations in a row are already burned, switch to `/infinite auto`, use `/infinite proxy` with your own proxy, or switch models with `/models`.
+- **URnetwork returns `proxy_pro_required` / `403 Forbidden`:**
+  URnetwork moved hosted HTTP proxies to paid UR Pro on December 26, 2026. Switch to `/infinite psiphon` (default) or `/infinite auto`, or use `/infinite proxy` with your own proxy.
 - **Parallel subagents:**
   Although `fetch`-level retry deduplicates concurrent rotations, spawning 10+ parallel subagents at once can quickly exhaust a single exit IP. Prefer sequential work or 1–2 subagents at a time on the free tier.
 - **Changes not taking effect after updating plugin files:**

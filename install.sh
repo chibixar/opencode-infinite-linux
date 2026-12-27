@@ -6,8 +6,10 @@ XDG_DATA="${XDG_DATA_HOME:-$HOME/.local/share}"
 XDG_CONFIG="${XDG_CONFIG_HOME:-$HOME/.config}"
 INSTALL_DIR="$XDG_DATA/opencode-infinite-plugin"
 STATE_DIR="$XDG_CONFIG/opencode-infinite-plugin"
-MODE="URNETWORK"
+MODE="PSIPHON"
 SKIP_MODE=0
+PSIPHON_URL="https://raw.githubusercontent.com/Psiphon-Labs/psiphon-tunnel-core-binaries/master/linux/psiphon-tunnel-core-x86_64"
+PSIPHON_SHA256="1bc1bffba94284562e3387e45be184ccfc9edbd753da6f9d058d4c9c167e3cfb"
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -21,11 +23,12 @@ while [ $# -gt 0 ]; do
       ;;
     -h|--help)
       cat <<'EOF'
-Usage: ./install.sh [--mode URNETWORK|AUTO|WARP|TOR|PROXY|NONE] [--skip-mode]
+Usage: ./install.sh [--mode PSIPHON|AUTO|WARP|TOR|PROXY|URNETWORK|NONE] [--skip-mode]
 
-Builds the Rust infinite-sidecar from source, installs the OpenCode Infinite
+Builds the Rust infinite-sidecar from source, downloads the official Linux
+psiphon-tunnel-core binary (SHA-256 verified), installs the OpenCode Infinite
 plugin into ~/.local/share/opencode-infinite-plugin, registers it in your
-OpenCode config, and sets the default egress mode (default: URNETWORK).
+OpenCode config, and sets the default egress mode (default: PSIPHON).
 EOF
       exit 0
       ;;
@@ -50,12 +53,30 @@ fi
 echo "==> [1/4] Building infinite-sidecar (Rust release build)..."
 cargo build --manifest-path "$ROOT/plugin/sidecar/Cargo.toml" --release --locked
 
-echo "==> [2/4] Staging plugin to $INSTALL_DIR..."
+echo "==> [2/4] Staging plugin and Psiphon core to $INSTALL_DIR..."
 mkdir -p "$INSTALL_DIR/sidecar/bin"
 rm -rf "$INSTALL_DIR/src" "$INSTALL_DIR/gui" "$INSTALL_DIR/agents"
 cp -r "$ROOT/plugin/src" "$ROOT/plugin/gui" "$ROOT/plugin/package.json" "$ROOT/plugin/agents" "$INSTALL_DIR/"
 cp "$ROOT/plugin/sidecar/target/release/infinite-sidecar" "$INSTALL_DIR/sidecar/bin/infinite-sidecar"
 chmod 755 "$INSTALL_DIR/sidecar/bin/infinite-sidecar"
+
+if [ "$(uname -m)" = "x86_64" ]; then
+  PSIPHON_BIN="$INSTALL_DIR/sidecar/bin/psiphon-tunnel-core"
+  if [ ! -x "$PSIPHON_BIN" ] || [ "$(sha256sum "$PSIPHON_BIN" | awk '{print $1}')" != "$PSIPHON_SHA256" ]; then
+    echo "    Downloading official Linux psiphon-tunnel-core (x86_64)..."
+    curl -fsSL -o "$PSIPHON_BIN.tmp" "$PSIPHON_URL"
+    GOT_SHA="$(sha256sum "$PSIPHON_BIN.tmp" | awk '{print $1}')"
+    if [ "$GOT_SHA" != "$PSIPHON_SHA256" ]; then
+      rm -f "$PSIPHON_BIN.tmp"
+      echo "Error: psiphon-tunnel-core SHA-256 mismatch (got $GOT_SHA)" >&2
+      exit 1
+    fi
+    mv "$PSIPHON_BIN.tmp" "$PSIPHON_BIN"
+    chmod 755 "$PSIPHON_BIN"
+  fi
+else
+  echo "    Note: non-x86_64 architecture ($(uname -m)); build psiphon-tunnel-core from source or use --mode AUTO/PROXY/TOR." >&2
+fi
 
 echo "==> [3/4] Registering plugin in OpenCode config..."
 OC_CFG_DIR="$XDG_CONFIG/opencode"

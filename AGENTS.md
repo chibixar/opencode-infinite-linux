@@ -13,6 +13,7 @@ This document is for AI agents and developers debugging or modifying `opencode-i
   - `src/egress-identity.ts` — `model.request` & `http.request` hooks for `ses_*` hashing and `prompt_cache_key` rewriting
   - `src/control.ts` — reads 64-hex Bearer token from `control.token`
   - `sidecar/bin/infinite-sidecar` — compiled Rust binary (`plugin/sidecar`)
+  - `sidecar/bin/psiphon-tunnel-core` — official Linux x86_64 Psiphon core (SHA-256 verified by `install.sh`)
 - **OpenCode config:** `~/.config/opencode/opencode.jsonc` (contains `"plugins": ["/home/<user>/.local/share/opencode-infinite-plugin"]`)
 - **Sidecar state:** `~/.config/opencode-infinite-plugin/`
   - `control.token` — 32-byte hex Bearer token for `127.0.0.1:18130` (`chmod 600`)
@@ -54,7 +55,10 @@ These were discovered and fixed during live Linux debugging:
 
 5. **Never call `POST /stop` in `install.sh` after setting mode:**
    - In `plugin/sidecar/src/main.rs`, `POST /stop` calls `infinite_core::engine::cut_to_none()`, which overwrites `infinite.json` with `"mode": "NONE"`.
-   - `install.sh` MUST terminate its temporary setup sidecar with `SIGTERM` (`kill "$SPID"`) so the configured mode (`URNETWORK`) stays persisted.
+   - `install.sh` MUST terminate its temporary setup sidecar with `SIGTERM` (`kill "$SPID"`) so the configured mode (`PSIPHON`) stays persisted.
+
+7. **URnetwork free hosted proxies deprecated (Dec 26, 2026):**
+   - `api.bringyour.com` now returns `upgrade_required: true, reason: "proxy_pro_required"` for anonymous/free accounts. Default mode is `PSIPHON` (31 countries, `psiphon-tunnel-core` in `sidecar/bin/`).
 
 6. **Persistent `opencode serve --service` caching:**
    - OpenCode `v2.6+` keeps a background `opencode serve --service` running across CLI invocations.
